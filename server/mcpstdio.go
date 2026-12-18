@@ -106,37 +106,31 @@ type stdioMCPClient struct {
 	closeOnce   sync.Once
 }
 
-const maxSandboxBrowserMCPPerTarget = 2
-
-var (
-	sandboxBrowserSlotsMu sync.Mutex
-	sandboxBrowserSlots   = map[string]chan struct{}{}
-)
-
-func acquireSandboxBrowserSlot(ctx context.Context, targetKey string) (func(), error) {
-	sandboxBrowserSlotsMu.Lock()
-	ch, ok := sandboxBrowserSlots[targetKey]
-	if !ok {
-		ch = make(chan struct{}, maxSandboxBrowserMCPPerTarget)
-		sandboxBrowserSlots[targetKey] = ch
-	}
-	sandboxBrowserSlotsMu.Unlock()
-	select {
-	case ch <- struct{}{}:
-		var once sync.Once
-		return func() {
-			once.Do(func() { <-ch })
-		}, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-func newStdioMCPClient(ctx context.Context, server, workDir, command string, env map[string]string, args ...string) (*stdioMCPClient, error) {
+func newStdioMCPClient(ctx context.Context, server, workDir, command string, env map[string]string, args ...string) (mcpClient, error) {
 	if mgr := sandbox.Default(); mgr != nil && mgr.Enabled() {
 		if target, ok := sandbox.TargetFrom(ctx); ok {
-			return newSandboxStdioMCPClient(ctx, mgr, target, server, workDir, command, env, args...)
+			spawn := func(spawnCtx context.Context) (*stdioMCPClient, error) {
+				return newSandboxStdioMCPClient(spawnCtx, mgr, target, server, workDir, command, env, args...)
+			}
+			if server == browserMCPName && target.Scope == sandbox.ScopeTask {
+				launchKey := stdioLaunchKey(mgr.Config().Image, server, command, env, args)
+				return newLazyBrowserMCPClient(ctx, server, target.Key(), launchKey, spawn), nil
+			}
+			c, err := spawn(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return c, nil
 		}
 	}
+	c, err := newLocalStdioMCPClient(ctx, server, workDir, command, env, args...)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func newLocalStdioMCPClient(ctx context.Context, server, workDir, command string, env map[string]string, args ...string) (*stdioMCPClient, error) {
 	cmd := exec.Command(command, args...)
 	if strings.TrimSpace(workDir) != "" {
 		cmd.Dir = workDir
@@ -184,14 +178,6 @@ func newStdioMCPClient(ctx context.Context, server, workDir, command string, env
 }
 
 func newSandboxStdioMCPClient(ctx context.Context, mgr *sandbox.Manager, target sandbox.Target, server, workDir, command string, env map[string]string, args ...string) (*stdioMCPClient, error) {
-	var releaseSlot func()
-	if server == browserMCPName && target.Scope == sandbox.ScopeTask {
-		rel, err := acquireSandboxBrowserSlot(ctx, target.Key())
-		if err != nil {
-			return nil, fmt.Errorf("wait browser sandbox slot for %s: %w", target.Key(), err)
-		}
-		releaseSlot = rel
-	}
 	containerWorkDir := sandbox.ContainerWorkDir
 	if strings.TrimSpace(workDir) != "" {
 		containerWorkDir = sandbox.HostToContainerPath(mgr.Config().LocalRootFor(target), workDir)
@@ -208,22 +194,18 @@ func newSandboxStdioMCPClient(ctx context.Context, mgr *sandbox.Manager, target 
 		Env:     envSlice,
 	})
 	if err != nil {
-		if releaseSlot != nil {
-			releaseSlot()
-		}
 		return nil, err
 	}
 	stderr := newTailBuffer(4096)
 	go func() { _, _ = io.Copy(stderr, stream.Stderr) }()
 	c := &stdioMCPClient{
-		server:      server,
-		w:           stream.Stdin,
-		pending:     map[int]chan stdioRPCResponse{},
-		closeCh:     make(chan struct{}),
-		stream:      stream,
-		stdin:       stream.Stdin,
-		stderr:      stderr,
-		releaseSlot: releaseSlot,
+		server:  server,
+		w:       stream.Stdin,
+		pending: map[int]chan stdioRPCResponse{},
+		closeCh: make(chan struct{}),
+		stream:  stream,
+		stdin:   stream.Stdin,
+		stderr:  stderr,
 	}
 	go c.readLoop(stream.Stdout)
 	if err := c.initialize(ctx); err != nil {
@@ -440,6 +422,14 @@ func (c *stdioMCPClient) initialize(ctx context.Context) error {
 }
 
 func (c *stdioMCPClient) Tools(ctx context.Context) ([]actool.CoreTool, error) {
+	remote, err := c.listRemoteTools(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return wrapStdioMCPTools(c.server, remote, c.call), nil
+}
+
+func (c *stdioMCPClient) listRemoteTools(ctx context.Context) ([]stdioRemoteTool, error) {
 	raw, err := c.call(ctx, "tools/list", map[string]any{})
 	if err != nil {
 		return nil, err
@@ -450,19 +440,26 @@ func (c *stdioMCPClient) Tools(ctx context.Context) ([]actool.CoreTool, error) {
 	if err := json.Unmarshal(raw, &res); err != nil {
 		return nil, err
 	}
-	out := make([]actool.CoreTool, 0, len(res.Tools))
-	for _, rt := range res.Tools {
-		out = append(out, c.wrap(rt))
-	}
-	return out, nil
+	return res.Tools, nil
 }
 
-func (c *stdioMCPClient) wrap(rt stdioRemoteTool) actool.CoreTool {
+// stdioCallFunc sends one JSON-RPC request to a (possibly not yet started) MCP server.
+type stdioCallFunc func(ctx context.Context, method string, params any) (json.RawMessage, error)
+
+func wrapStdioMCPTools(server string, remote []stdioRemoteTool, call stdioCallFunc) []actool.CoreTool {
+	out := make([]actool.CoreTool, 0, len(remote))
+	for _, rt := range remote {
+		out = append(out, wrapStdioMCPTool(server, rt, call))
+	}
+	return out
+}
+
+func wrapStdioMCPTool(server string, rt stdioRemoteTool, call stdioCallFunc) actool.CoreTool {
 	schema := rt.InputSchema
 	if schema == nil {
 		schema = map[string]any{"type": "object"}
 	}
-	full := mcp.ToolName(c.server, rt.Name)
+	full := mcp.ToolName(server, rt.Name)
 	return actool.Build(actool.Spec{
 		Name:        full,
 		Description: rt.Description,
@@ -475,7 +472,7 @@ func (c *stdioMCPClient) wrap(rt stdioRemoteTool) actool.CoreTool {
 			if len(in) > 0 {
 				_ = json.Unmarshal(in, &args)
 			}
-			raw, err := c.call(ctx, "tools/call", map[string]any{"name": rt.Name, "arguments": args})
+			raw, err := call(ctx, "tools/call", map[string]any{"name": rt.Name, "arguments": args})
 			if err != nil {
 				return actool.Errorf("Error: " + err.Error()), nil
 			}
